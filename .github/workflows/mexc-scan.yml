@@ -33,5 +33,5 @@ jobs:
       - name: MEXC piyasasını tara
         env:
           CLOUDFLARE_SIGNAL_URL: ${{ secrets.CLOUDFLARE_SIGNAL_URL }}
-          CLOUDFLARE_INGRESS_SECRET: ${{ secrets.CLOUDFLARE_INGRESS_SECRET }}
+          INGRESS_SECRET: ${{ secrets.INGRESS_SECRET }}
         run: python mexc_scan_once.py
