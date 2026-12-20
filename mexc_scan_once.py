@@ -312,7 +312,7 @@ def scan_symbol(item, due, now_ms):
 
 def main():
     url = os.environ.get("CLOUDFLARE_SIGNAL_URL", "").strip()
-    secret = os.environ.get("CLOUDFLARE_INGRESS_SECRET", "").strip()
+    secret = os.environ.get("INGRESS_SECRET", "").strip()
     if not url or not secret:
         raise RuntimeError("GitHub Secrets eksik: CLOUDFLARE_SIGNAL_URL ve CLOUDFLARE_INGRESS_SECRET")
     now = datetime.now(TZ)
