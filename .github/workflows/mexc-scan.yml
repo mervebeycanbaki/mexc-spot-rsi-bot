@@ -1,0 +1,34 @@
+
+name: MEXC Spot RSI Scanner
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mexc-spot-rsi-scan
+  cancel-in-progress: true
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Depoyu indir
+        uses: actions/checkout@v4
+
+      - name: Python kur
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Gereksinimleri kur
+        run: pip install -r requirements.txt
+
+      - name: MEXC piyasasını tara
+        env:
+          CLOUDFLARE_SIGNAL_URL: ${{ secrets.CLOUDFLARE_SIGNAL_URL }}
+          CLOUDFLARE_INGRESS_SECRET: ${{ secrets.CLOUDFLARE_INGRESS_SECRET }}
+        run: python mexc_scan_once.py
