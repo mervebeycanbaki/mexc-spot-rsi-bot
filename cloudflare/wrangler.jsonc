@@ -1,0 +1,15 @@
+{
+  "$schema": "https://raw.githubusercontent.com/cloudflare/workers-sdk/main/packages/wrangler/config-schema.json",
+  "name": "mexc-spot-rsi-controller",
+  "main": "mexc_worker.js",
+  "compatibility_date": "2026-12-20",
+  "kv_namespaces": [
+    {
+      "binding": "BOT_STATE",
+      "id": "PASTE_YOUR_KV_NAMESPACE_ID_HERE"
+    }
+  ],
+  "triggers": {
+    "crons": ["* * * * *"]
+  }
+}
