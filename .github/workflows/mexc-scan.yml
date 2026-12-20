@@ -3,18 +3,21 @@ name: MEXC Spot RSI Scanner
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: "7,22,37,52 * * * *"
 
 permissions:
   contents: read
 
 concurrency:
   group: mexc-spot-rsi-scan
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   scan:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+
     steps:
       - name: Depoyu indir
         uses: actions/checkout@v4
