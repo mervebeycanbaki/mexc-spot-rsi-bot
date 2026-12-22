@@ -1,11 +1,11 @@
+
 #!/usr/bin/env python3
-"""Public-data-only MEXC Spot scanner. It never sends exchange orders."""
+"""MEXC Spot RSI scanner - Regular and Hidden Bullish only."""
 from __future__ import annotations
 
 import json
 import logging
 import os
-import sys
 import time
 from datetime import datetime
 from pathlib import Path
@@ -15,50 +15,96 @@ import pandas as pd
 import requests
 
 BASE_URL = "https://api.mexc.com"
-CONFIG = json.loads(Path(__file__).with_name("config.json").read_text(encoding="utf-8"))
+CONFIG = json.loads(
+    Path(__file__).with_name("config.json").read_text(encoding="utf-8")
+)
 TZ = ZoneInfo(CONFIG.get("timezone", "Europe/Istanbul"))
-logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s"
+)
 LOG = logging.getLogger("mexc_scan")
+
 SESSION = requests.Session()
-SESSION.headers.update({"User-Agent": "MEXC-Public-RSI-Scanner/1.0"})
+SESSION.headers.update({"User-Agent": "MEXC-Public-RSI-Scanner/2.0"})
+
+TIMEFRAMES = {
+    "5m": 5,
+    "15m": 15,
+    "30m": 30,
+    "1h": 60,
+}
 
 
-def api_get(path: str, params: dict | None = None):
-    delay = float(CONFIG["api_delay_seconds"])
-    attempts = 5
-    for attempt in range(attempts):
+def safe_float(value, default=0.0):
+    try:
+        number = float(value)
+        if pd.notna(number) and abs(number) != float("inf"):
+            return number
+    except (TypeError, ValueError):
+        pass
+    return default
+
+
+def api_get(path, params=None):
+    delay = float(CONFIG.get("api_delay_seconds", 0.05))
+    timeout = float(CONFIG.get("request_timeout_seconds", 15))
+
+    for attempt in range(5):
         try:
-            response = SESSION.get(BASE_URL + path, params=params, timeout=float(CONFIG["request_timeout_seconds"]))
+            response = SESSION.get(
+                BASE_URL + path,
+                params=params,
+                timeout=timeout
+            )
+
             if response.status_code in (418, 429):
-                wait = min(float(response.headers.get("Retry-After", 2 ** (attempt + 1))), 30)
-                LOG.warning("MEXC rate limit (%s); %.1f sn bekleniyor", response.status_code, wait)
+                wait = min(
+                    float(response.headers.get("Retry-After", 2 ** (attempt + 1))),
+                    30
+                )
+                LOG.warning("MEXC limit: %s. Bekleme: %.1f sn",
+                            response.status_code, wait)
                 time.sleep(wait)
                 continue
+
             response.raise_for_status()
             data = response.json()
-            if isinstance(data, dict) and data.get("code") not in (None, 0, "0", 200, "200"):
+
+            if isinstance(data, dict) and data.get("code") not in (
+                None, 0, "0", 200, "200"
+            ):
                 raise RuntimeError(f"MEXC API hatası: {data}")
+
             if delay:
                 time.sleep(delay)
+
             return data
+
         except (requests.RequestException, ValueError) as exc:
-            if attempt == attempts - 1:
+            if attempt == 4:
                 raise
             wait = min(2 ** attempt, 20)
-            LOG.warning("MEXC istek hatası: %s; %s sn sonra tekrar", exc, wait)
+            LOG.warning("API hatası: %s. %s sn sonra tekrar", exc, wait)
             time.sleep(wait)
+
     raise RuntimeError(f"MEXC isteği tamamlanamadı: {path}")
 
 
 def eligible_universe():
-    """Return active, market-order-capable USDT Spot pairs over the 24h quote-volume threshold.
-
-    No top-N truncation is applied. The diagnostic counters explain every exclusion.
-    """
     info = api_get("/api/v3/exchangeInfo")
     symbols = info.get("symbols", []) if isinstance(info, dict) else []
+
     tickers = api_get("/api/v3/ticker/24hr")
-    ticker_map = {str(t.get("symbol")): t for t in tickers if isinstance(t, dict)}
+    ticker_map = {
+        str(item.get("symbol")): item
+        for item in tickers
+        if isinstance(item, dict)
+    }
+
+    threshold = float(CONFIG.get("min_quote_volume_usdt", 500000))
+    eligible = []
 
     stats = {
         "exchange_symbols_total": len(symbols),
@@ -67,275 +113,445 @@ def eligible_universe():
         "spot_allowed": 0,
         "market_order_supported": 0,
         "ticker_found": 0,
-        "valid_price": 0,
         "over_volume_threshold": 0,
-        "quote_volume_fallback_used": 0,
     }
-    eligible = []
-    threshold = float(CONFIG["min_quote_volume_usdt"])
 
     for item in symbols:
         symbol = str(item.get("symbol", ""))
         quote_asset = str(item.get("quoteAsset", "")).upper()
-        # Some exchangeInfo variants may omit quoteAsset; symbol suffix is a safe fallback.
-        is_usdt = quote_asset == "USDT" if quote_asset else symbol.endswith("USDT")
+
+        is_usdt = (
+            quote_asset == "USDT"
+            if quote_asset
+            else symbol.endswith("USDT")
+        )
         if not is_usdt:
             continue
+
         stats["usdt_pairs"] += 1
 
         status = str(item.get("status", "")).upper()
         if status not in {"1", "ENABLED", "TRADING"}:
             continue
+
         stats["usdt_online"] += 1
 
         if item.get("isSpotTradingAllowed") is False:
             continue
+
         stats["spot_allowed"] += 1
 
         order_types = item.get("orderTypes") or ["MARKET"]
         if "MARKET" not in order_types:
             continue
+
         stats["market_order_supported"] += 1
 
         ticker = ticker_map.get(symbol)
         if not ticker:
             continue
+
         stats["ticker_found"] += 1
 
-        last = safe_float(ticker.get("lastPrice"))
-        if last <= 0:
+        price = safe_float(ticker.get("lastPrice"))
+        if price <= 0:
             continue
-        stats["valid_price"] += 1
 
         quote_volume = safe_float(ticker.get("quoteVolume"))
+
         if quote_volume <= 0:
-            # MEXC may return quoteVolume as null; base volume × last price estimates USDT turnover.
-            base_volume = safe_float(ticker.get("volume"))
-            quote_volume = base_volume * last
-            stats["quote_volume_fallback_used"] += 1
+            quote_volume = safe_float(ticker.get("volume")) * price
 
         if quote_volume >= threshold:
-            eligible.append({"symbol": symbol, "last_price": last, "quote_volume_usdt": quote_volume})
+            eligible.append({
+                "symbol": symbol,
+                "last_price": price,
+                "quote_volume_usdt": quote_volume,
+            })
 
     stats["over_volume_threshold"] = len(eligible)
-    eligible.sort(key=lambda x: x["quote_volume_usdt"], reverse=True)
-    LOG.info("MEXC piyasa evreni teşhisi: %s", json.dumps(stats, ensure_ascii=False))
-    LOG.info("Hacim eşiği: %.0f USDT | Eşiği geçen tüm uygun Spot USDT pariteleri: %d (üst sınır uygulanmadı)", threshold, len(eligible))
-    if eligible:
-        LOG.info("Hacmi en yüksek ilk 10 uygun parite: %s", ", ".join(
-            f"{x['symbol']}={x['quote_volume_usdt']:.0f} USDT" for x in eligible[:10]
-        ))
+    eligible.sort(
+        key=lambda item: item["quote_volume_usdt"],
+        reverse=True
+    )
+
+    LOG.info("Piyasa evreni: %s", json.dumps(stats, ensure_ascii=False))
+    LOG.info(
+        "Hacim eşiği: %.0f USDT | Uygun Spot parite: %d",
+        threshold,
+        len(eligible)
+    )
+
     return eligible
 
 
-def safe_float(x, default=0.0):
-    try:
-        value = float(x)
-        return value if pd.notna(value) and abs(value) != float("inf") else default
-    except (TypeError, ValueError):
-        return default
-
-
-def candles_to_frame(rows, now_ms: int) -> pd.DataFrame:
+def candles_to_frame(rows, now_ms):
     values = []
+
     for row in rows:
         if len(row) < 7:
             continue
+
         try:
-            open_ms, close_ms = int(row[0]), int(row[6])
+            open_ms = int(row[0])
+            close_ms = int(row[6])
+
+            # Açık olan mumları kullanma.
             if close_ms >= now_ms:
                 continue
-            values.append({"open_ms": open_ms, "open": float(row[1]), "high": float(row[2]),
-                           "low": float(row[3]), "close": float(row[4]), "volume": float(row[5]),
-                           "close_ms": close_ms})
+
+            values.append({
+                "open_ms": open_ms,
+                "open": float(row[1]),
+                "high": float(row[2]),
+                "low": float(row[3]),
+                "close": float(row[4]),
+                "volume": float(row[5]),
+                "close_ms": close_ms,
+            })
+
         except (TypeError, ValueError):
             continue
+
     if not values:
         return pd.DataFrame()
-    frame = pd.DataFrame(values).drop_duplicates("open_ms").sort_values("open_ms")
-    frame["time"] = pd.to_datetime(frame["open_ms"], unit="ms", utc=True)
+
+    frame = pd.DataFrame(values)
+    frame = frame.drop_duplicates("open_ms").sort_values("open_ms")
+    frame["time"] = pd.to_datetime(
+        frame["open_ms"], unit="ms", utc=True
+    )
+
     return frame.set_index("time")
 
 
-def aggregate_candles(frame: pd.DataFrame, target_minutes: int) -> pd.DataFrame:
+def aggregate_candles(frame, target_minutes):
     if frame.empty or target_minutes == 5:
         return frame.copy()
+
     expected = target_minutes // 5
-    result = frame.resample(f"{target_minutes}min", origin="epoch", label="left", closed="left").agg(
-        open=("open", "first"), high=("high", "max"), low=("low", "min"),
-        close=("close", "last"), volume=("volume", "sum"), count=("close", "count"))
+
+    result = frame.resample(
+        f"{target_minutes}min",
+        origin="epoch",
+        label="left",
+        closed="left"
+    ).agg(
+        open=("open", "first"),
+        high=("high", "max"),
+        low=("low", "min"),
+        close=("close", "last"),
+        volume=("volume", "sum"),
+        count=("close", "count"),
+    )
+
+    # Eksik 5 dakikalık mumlardan oluşan grupları kullanma.
     return result[result["count"] == expected].drop(columns=["count"])
 
 
-def calculate_rsi(close: pd.Series, period: int = 14) -> pd.Series:
+def calculate_rsi(close, period=14):
     delta = close.diff()
     gain = delta.clip(lower=0)
     loss = -delta.clip(upper=0)
-    avg_gain = gain.ewm(alpha=1 / period, adjust=False, min_periods=period).mean()
-    avg_loss = loss.ewm(alpha=1 / period, adjust=False, min_periods=period).mean()
+
+    avg_gain = gain.ewm(
+        alpha=1 / period,
+        adjust=False,
+        min_periods=period
+    ).mean()
+
+    avg_loss = loss.ewm(
+        alpha=1 / period,
+        adjust=False,
+        min_periods=period
+    ).mean()
+
     rs = avg_gain / avg_loss.replace(0, float("nan"))
     rsi = 100 - (100 / (1 + rs))
+
     rsi = rsi.where(avg_loss != 0, 100.0)
     rsi = rsi.where(avg_gain != 0, 0.0)
+
     return rsi
 
 
-def find_pivots(values, left, right, mode):
-    out = []
-    for i in range(left, len(values) - right):
-        window = values[i-left:i+right+1]
-        extreme = min(window) if mode == "low" else max(window)
-        if values[i] == extreme and window.index(extreme) == left:
-            out.append(i)
-    return out
+def find_pivots(values, left, right):
+    pivots = []
+
+    for index in range(left, len(values) - right):
+        window = values[index-left:index+right+1]
+        minimum = min(window)
+
+        if values[index] == minimum and window.index(minimum) == left:
+            pivots.append(index)
+
+    return pivots
 
 
-def candle_pattern(row, previous=None):
-    o, h, l, c = (float(row[k]) for k in ("open", "high", "low", "close"))
-    span = h - l
-    if span <= 0:
-        return None, h, l
-    body = abs(c-o)
-    lower = min(o, c)-l
-    upper = h-max(o, c)
-    close_loc = (c-l)/span
-    if lower >= max(2*body, .5*span) and upper <= .25*span and close_loc >= .60:
-        return "HAMMER", h, l
-    if upper >= max(2*body, .5*span) and lower <= .25*span and close_loc <= .40:
-        return "SHOOTING_STAR", h, l
-    if previous is not None:
-        po, pc = float(previous["open"]), float(previous["close"])
-        if pc > po and c < o and o >= pc and c <= po:
-            return "BEARISH_ENGULFING", h, l
-    return None, h, l
+def detect_bullish_divergence(frame, timeframe):
+    if frame.empty:
+        return None
 
-
-def detect_divergence(frame: pd.DataFrame, timeframe: str):
     cfg = CONFIG
-    left, right = int(cfg["pivot_left"]), int(cfg["pivot_right"])
-    min_bars = max(int(cfg["rsi_period"]) + left + right + 8, 40)
-    if frame.empty or len(frame) < min_bars:
+
+    left = int(cfg.get("pivot_left", 3))
+    right = int(cfg.get("pivot_right", 3))
+    period = int(cfg.get("rsi_period", 14))
+
+    min_bars = max(period + left + right + 8, 40)
+
+    if len(frame) < min_bars:
         return None
+
     frame = frame.copy()
-    frame["rsi"] = calculate_rsi(frame["close"].astype(float), int(cfg["rsi_period"]))
+    frame["rsi"] = calculate_rsi(frame["close"].astype(float), period)
     frame = frame.dropna(subset=["rsi"])
-    if len(frame) < min_bars - int(cfg["rsi_period"]):
+
+    if len(frame) < min_bars - period:
         return None
-    latest_i = len(frame) - 1
-    latest, previous = frame.iloc[latest_i], frame.iloc[latest_i - 1]
-    recent = frame.iloc[max(0, latest_i-left):latest_i]
-    if len(recent) < left:
-        return None
+
     lows = frame["low"].astype(float).tolist()
-    highs = frame["high"].astype(float).tolist()
     rsis = frame["rsi"].astype(float).tolist()
     times = frame.index
-    min_price_delta = float(cfg["min_price_difference_pct"])
-    min_rsi_delta = float(cfg["min_rsi_difference"])
-    max_gap = int(cfg["max_pivot_gap_bars"])
-    mins = {"5m": 5, "15m": 15, "30m": 30, "1h": 60}
-    candle_ms = int(times[latest_i].timestamp() * 1000)
-    next_ms = candle_ms + mins[timeframe] * 60_000
-    expiry = next_ms + mins[timeframe] * 60_000
-    pattern, ph, pl = candle_pattern(latest, previous)
 
-    old_lows = find_pivots(lows[:-1], left, right, "low")
-    if old_lows:
-        old = old_lows[-1]
-        gap = latest_i - old
-        price_change = lows[latest_i] / lows[old] - 1 if lows[old] else 0
-        rsi_change = rsis[latest_i] - rsis[old]
-        if (2 <= gap <= max_gap and lows[latest_i] < min(float(x) for x in recent["low"])
-                and price_change <= -min_price_delta and rsi_change >= min_rsi_delta and pattern == "HAMMER"):
-            sid = f"{timeframe}|bullish|{int(times[old].timestamp()*1000)}|{candle_ms}"
-            return {"signal_id": sid, "direction": "bullish", "timeframe": timeframe,
-                    "old_pivot_ms": int(times[old].timestamp()*1000), "pivot_ms": candle_ms,
-                    "price_change_pct": price_change*100, "rsi_change": rsi_change,
-                    "pattern": pattern, "pattern_high": ph, "pattern_low": pl,
-                    "trigger_price": ph, "next_candle_open_ms": next_ms,
-                    "trigger_expiry_ms": expiry}
+    pivots = find_pivots(lows, left, right)
 
-    old_highs = find_pivots(highs[:-1], left, right, "high")
-    if old_highs:
-        old = old_highs[-1]
-        gap = latest_i - old
-        price_change = highs[latest_i] / highs[old] - 1 if highs[old] else 0
-        rsi_change = rsis[latest_i] - rsis[old]
-        if (2 <= gap <= max_gap and highs[latest_i] > max(float(x) for x in recent["high"])
-                and price_change >= min_price_delta and rsi_change <= -min_rsi_delta
-                and pattern in ("SHOOTING_STAR", "BEARISH_ENGULFING")):
-            sid = f"{timeframe}|bearish|{int(times[old].timestamp()*1000)}|{candle_ms}"
-            return {"signal_id": sid, "direction": "bearish", "timeframe": timeframe,
-                    "old_pivot_ms": int(times[old].timestamp()*1000), "pivot_ms": candle_ms,
-                    "price_change_pct": price_change*100, "rsi_change": rsi_change,
-                    "pattern": pattern, "pattern_high": ph, "pattern_low": pl,
-                    "trigger_price": pl, "next_candle_open_ms": next_ms,
-                    "trigger_expiry_ms": expiry}
-    return None
+    if len(pivots) < 2:
+        return None
+
+    old_index = pivots[-2]
+    new_index = pivots[-1]
+
+    gap = new_index - old_index
+    max_gap = int(cfg.get("max_pivot_gap_bars", 60))
+
+    if gap < 2 or gap > max_gap:
+        return None
+
+    old_price = lows[old_index]
+    new_price = lows[new_index]
+
+    old_rsi = rsis[old_index]
+    new_rsi = rsis[new_index]
+
+    if old_price <= 0:
+        return None
+
+    min_price_delta = float(
+        cfg.get("min_price_difference_pct", 0.001)
+    )
+    min_rsi_delta = float(
+        cfg.get("min_rsi_difference", 2.0)
+    )
+
+    price_change = (new_price / old_price) - 1
+    rsi_change = new_rsi - old_rsi
+
+    signal_type = None
+
+    # Regular Bullish:
+    # Fiyat daha düşük dip, RSI daha yüksek dip yapar.
+    if (
+        price_change <= -min_price_delta
+        and rsi_change >= min_rsi_delta
+    ):
+        signal_type = "REGULAR_BULLISH"
+
+    # Hidden Bullish:
+    # Fiyat daha yüksek dip, RSI daha düşük dip yapar.
+    elif (
+        price_change >= min_price_delta
+        and rsi_change <= -min_rsi_delta
+    ):
+        signal_type = "HIDDEN_BULLISH"
+
+    if signal_type is None:
+        return None
+
+    # Sinyal yalnızca kapanmış mumlar üzerinden değerlendirilir.
+    latest = frame.iloc[-1]
+    latest_time = times[-1]
+
+    minutes = TIMEFRAMES[timeframe]
+    latest_open_ms = int(latest_time.timestamp() * 1000)
+
+    next_candle_open_ms = latest_open_ms + minutes * 60_000
+    trigger_expiry_ms = next_candle_open_ms + minutes * 60_000
+
+    # Son kapanmış mumun tepesinin sonraki mumda kırılması beklenir.
+    trigger_price = float(latest["high"])
+
+    old_pivot_ms = int(times[old_index].timestamp() * 1000)
+    new_pivot_ms = int(times[new_index].timestamp() * 1000)
+
+    signal_id = (
+        f"{timeframe}|{signal_type}|"
+        f"{old_pivot_ms}|{new_pivot_ms}"
+    )
+
+    return {
+        "signal_id": signal_id,
+        "direction": "bullish",
+        "signal_type": signal_type,
+        "timeframe": timeframe,
+        "old_pivot_ms": old_pivot_ms,
+        "pivot_ms": new_pivot_ms,
+        "price_change_pct": price_change * 100,
+        "rsi_change": rsi_change,
+        "pattern": signal_type,
+        "pattern_high": trigger_price,
+        "pattern_low": float(latest["low"]),
+        "trigger_price": trigger_price,
+        "next_candle_open_ms": next_candle_open_ms,
+        "trigger_expiry_ms": trigger_expiry_ms,
+    }
 
 
-def due_timeframes(now: datetime):
-    """Scan every configured timeframe on each run.
-
-    GitHub scheduled jobs can start late (for example at :02 instead of :00).
-    Selecting timeframes from the runner's exact wall-clock minute can silently
-    skip 15m, 30m and 1h scans. The scanner already discards incomplete candles,
-    so checking all four timeframes each run safely evaluates the latest closed
-    candles regardless of scheduler delay.
-    """
+def due_timeframes(now):
+    # Her çalışmada dört zaman diliminin son kapanmış mumları kontrol edilir.
     return ["5m", "15m", "30m", "1h"]
 
 
 def scan_symbol(item, due, now_ms):
     symbol = item["symbol"]
-    five_rows = api_get("/api/v3/klines", {"symbol": symbol, "interval": "5m", "limit": int(CONFIG["candle_limit_5m"])})
-    five = candles_to_frame(five_rows, now_ms)
+
+    rows = api_get(
+        "/api/v3/klines",
+        {
+            "symbol": symbol,
+            "interval": "5m",
+            "limit": int(CONFIG.get("candle_limit_5m", 500)),
+        }
+    )
+
+    five_minute = candles_to_frame(rows, now_ms)
     found = []
-    for tf, minutes in (("5m", 5), ("15m", 15), ("30m", 30)):
-        if tf not in due:
+
+    for timeframe in ("5m", "15m", "30m"):
+        if timeframe not in due:
             continue
-        sig = detect_divergence(aggregate_candles(five, minutes), tf)
-        if sig:
-            sig.update({"symbol": symbol, "quote_volume_usdt": item["quote_volume_usdt"], "detected_at_ms": now_ms})
-            sig["signal_id"] = f"{symbol}|{sig['signal_id']}"
-            found.append(sig)
+
+        minutes = TIMEFRAMES[timeframe]
+        frame = aggregate_candles(five_minute, minutes)
+
+        signal = detect_bullish_divergence(frame, timeframe)
+
+        if signal:
+            signal.update({
+                "symbol": symbol,
+                "quote_volume_usdt": item["quote_volume_usdt"],
+                "detected_at_ms": now_ms,
+            })
+
+            signal["signal_id"] = (
+                f"{symbol}|{signal['signal_id']}"
+            )
+
+            found.append(signal)
+
     if "1h" in due:
-        rows_1h = api_get("/api/v3/klines", {"symbol": symbol, "interval": "60m", "limit": int(CONFIG["candle_limit_1h"])})
-        one = candles_to_frame(rows_1h, now_ms)
-        sig = detect_divergence(one, "1h")
-        if sig:
-            sig.update({"symbol": symbol, "quote_volume_usdt": item["quote_volume_usdt"], "detected_at_ms": now_ms})
-            sig["signal_id"] = f"{symbol}|{sig['signal_id']}"
-            found.append(sig)
+        rows_1h = api_get(
+            "/api/v3/klines",
+            {
+                "symbol": symbol,
+                "interval": "60m",
+                "limit": int(CONFIG.get("candle_limit_1h", 200)),
+            }
+        )
+
+        one_hour = candles_to_frame(rows_1h, now_ms)
+        signal = detect_bullish_divergence(one_hour, "1h")
+
+        if signal:
+            signal.update({
+                "symbol": symbol,
+                "quote_volume_usdt": item["quote_volume_usdt"],
+                "detected_at_ms": now_ms,
+            })
+
+            signal["signal_id"] = (
+                f"{symbol}|{signal['signal_id']}"
+            )
+
+            found.append(signal)
+
     return found
 
 
 def main():
     url = os.environ.get("CLOUDFLARE_SIGNAL_URL", "").strip()
     secret = os.environ.get("INGRESS_SECRET", "").strip()
+
     if not url or not secret:
-        raise RuntimeError("GitHub Secrets eksik: CLOUDFLARE_SIGNAL_URL ve CLOUDFLARE_INGRESS_SECRET")
+        raise RuntimeError(
+            "GitHub Secrets eksik: "
+            "CLOUDFLARE_SIGNAL_URL ve CLOUDFLARE_INGRESS_SECRET"
+        )
+
     now = datetime.now(TZ)
     due = due_timeframes(now)
-    LOG.info("MEXC Spot taraması | zaman=%s | zaman dilimleri=%s", now.isoformat(), due)
+
+    LOG.info(
+        "MEXC Spot Bullish taraması | zaman=%s | zaman dilimleri=%s",
+        now.isoformat(),
+        due
+    )
+
     eligible = eligible_universe()
-    LOG.info("24 saatlik hacmi >= %.0f USDT olan uygun parite: %d", CONFIG["min_quote_volume_usdt"], len(eligible))
+
+    LOG.info(
+        "24 saatlik hacmi >= %.0f USDT olan uygun parite: %d",
+        float(CONFIG.get("min_quote_volume_usdt", 500000)),
+        len(eligible)
+    )
+
     now_ms = int(time.time() * 1000)
     all_signals = []
-    for idx, item in enumerate(eligible, 1):
+
+    for index, item in enumerate(eligible, 1):
         try:
             found = scan_symbol(item, due, now_ms)
             all_signals.extend(found)
+
         except Exception as exc:
-            LOG.warning("%s taranamadı: %s", item["symbol"], exc)
-        if idx % 25 == 0 or idx == len(eligible):
-            LOG.info("Tarama ilerlemesi: %d/%d | bulunan sinyal=%d", idx, len(eligible), len(all_signals))
-    payload = {"scanned_at_ms": now_ms, "eligible_count": len(eligible), "timeframes": due, "signals": all_signals}
-    response = requests.post(url, json=payload, headers={"X-Scanner-Secret": secret}, timeout=20)
+            LOG.warning(
+                "%s taranamadı: %s",
+                item["symbol"],
+                exc
+            )
+
+        if index % 25 == 0 or index == len(eligible):
+            LOG.info(
+                "Tarama ilerlemesi: %d/%d | bullish sinyal=%d",
+                index,
+                len(eligible),
+                len(all_signals)
+            )
+
+    payload = {
+        "scanned_at_ms": now_ms,
+        "eligible_count": len(eligible),
+        "timeframes": due,
+        "signals": all_signals,
+    }
+
+    response = requests.post(
+        url,
+        json=payload,
+        headers={"X-Scanner-Secret": secret},
+        timeout=20
+    )
+
     response.raise_for_status()
     result = response.json()
+
     LOG.info("Cloudflare sinyal aktarımı: %s", result)
-    print(json.dumps({"eligible": len(eligible), "signals": len(all_signals), "cloudflare": result}, ensure_ascii=False))
+
+    print(json.dumps({
+        "eligible": len(eligible),
+        "signals": len(all_signals),
+        "cloudflare": result,
+    }, ensure_ascii=False))
 
 
 if __name__ == "__main__":
